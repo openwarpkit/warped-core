@@ -93,7 +93,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-static GATEWAY_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static GATEWAY_PROXY: parking_lot::Mutex<Option<SocketAddr>> = parking_lot::Mutex::new(None);
 
 pub fn set_gateway_proxy(address: &str) {
     let trimmed = address.trim();
@@ -102,7 +102,9 @@ pub fn set_gateway_proxy(address: &str) {
     }
     match trimmed.parse::<SocketAddr>() {
         Ok(parsed) => {
-            if GATEWAY_PROXY.set(parsed).is_ok() {
+            let mut current = GATEWAY_PROXY.lock();
+            if current.is_none() {
+                *current = Some(parsed);
                 log::info!(
                     "[+] gateway filtering active: http and https will traverse {parsed} inside the tunnel"
                 );
@@ -112,10 +114,16 @@ pub fn set_gateway_proxy(address: &str) {
     }
 }
 
-static ROUTES: std::sync::OnceLock<RuleSet> = std::sync::OnceLock::new();
+static ROUTES: parking_lot::Mutex<Option<Arc<RuleSet>>> = parking_lot::Mutex::new(None);
 
-fn routes() -> &'static RuleSet {
-    ROUTES.get_or_init(RuleSet::from_env)
+fn routes() -> Arc<RuleSet> {
+    ROUTES.lock().get_or_insert_with(|| Arc::new(RuleSet::from_env())).clone()
+}
+
+pub(crate) fn clear_profile() {
+    *ROUTES.lock() = None;
+    *GATEWAY_PROXY.lock() = None;
+    GATEWAY_HEALTHY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn routes_given() -> bool {
@@ -135,7 +143,7 @@ fn gateway_proxy() -> Option<SocketAddr> {
     if !GATEWAY_HEALTHY.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    GATEWAY_PROXY.get().copied()
+    *GATEWAY_PROXY.lock()
 }
 
 fn retire_gateway(reason: &str) {
@@ -930,7 +938,7 @@ async fn admit(mut sock: TcpStream, target: &Target, port: u16) -> Result<Option
         }
     }
 
-    match decide_route(routes(), target, named.as_deref(), port) {
+    match decide_route(&routes(), target, named.as_deref(), port) {
         Action::Block => {
             log::debug!("[route] block tcp {target}:{port}");
             if !replied {

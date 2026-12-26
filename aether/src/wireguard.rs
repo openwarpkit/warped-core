@@ -154,6 +154,8 @@ impl WgTunnel {
         let obf_sent = self.obf_sent.clone();
         let aethernoize = self.aethernoize.clone();
         let aethernoize_t = self.aethernoize.clone();
+        let aethernoize_h = self.aethernoize.clone();
+        let aethernoize_r = self.aethernoize.clone();
         let client_id = self.client_id;
         let client_id_h = self.client_id;
         let peer = self.peer;
@@ -186,7 +188,7 @@ impl WgTunnel {
                                 let mut pkt_vec = pkt.to_vec();
                                 inject_client_id(&mut pkt_vec, &client_id);
                                 drop(tunn);
-                                let _ = sock_r.send(&pkt_vec).await;
+                                let _ = aethernoize_r.send(&sock_r, &pkt_vec).await;
                             }
                             TunnResult::WriteToTunnelV4(pkt, _)
                             | TunnResult::WriteToTunnelV6(pkt, _) => {
@@ -244,7 +246,7 @@ impl WgTunnel {
                             }
                         }
 
-                        let _ = sock_w.send(&pkt_vec).await;
+                        let _ = aethernoize.send(&sock_w, &pkt_vec).await;
 
                         // Post-handshake junk once only — not on every data packet.
                         if aethernoize.jc_after_hs > 0 && !post_hs_junk_sent {
@@ -272,7 +274,7 @@ impl WgTunnel {
                     if aethernoize_t.is_enabled() {
                         aethernoize::send_keepalive_junk(&sock_t, &aethernoize_t).await;
                     }
-                    let _ = sock_t.send(&pkt_vec).await;
+                    let _ = aethernoize_t.send(&sock_t, &pkt_vec).await;
                 }
             }
         });
@@ -296,7 +298,7 @@ impl WgTunnel {
                 let probe = build_dataplane_probe(local_ipv4);
                 let mut tunn = tunn_h.lock().await;
                 if let Err(e) =
-                    send_dataplane_probe(&sock_h, &mut tunn, &client_id_h, &probe, &mut out_buf)
+                    send_dataplane_probe(&sock_h, &mut tunn, &client_id_h, &aethernoize_h, &probe, &mut out_buf)
                         .await
                 {
                     log::trace!("[wg] health probe send failed: {e}");
@@ -403,6 +405,7 @@ async fn send_dataplane_probe(
     sock: &UdpSocket,
     tunn: &mut Tunn,
     client_id: &[u8; 3],
+    aethernoize: &AetherNoizeConfig,
     probe: &[u8],
     out_buf: &mut [u8],
 ) -> Result<()> {
@@ -410,7 +413,7 @@ async fn send_dataplane_probe(
         TunnResult::WriteToNetwork(pkt) => {
             let mut v = pkt.to_vec();
             inject_client_id(&mut v, client_id);
-            sock.send(&v).await?;
+            aethernoize.send(sock, &v).await?;
         }
         TunnResult::Err(e) => {
             return Err(AetherError::from(WireGuardError::Encapsulation(format!(
@@ -429,6 +432,7 @@ async fn verify_dataplane(
     sock: &UdpSocket,
     tunn: &mut Tunn,
     client_id: &[u8; 3],
+    aethernoize: &AetherNoizeConfig,
     local_ipv4: Ipv4Addr,
     start: Instant,
     deadline: Instant,
@@ -440,7 +444,7 @@ async fn verify_dataplane(
 
     let mut successes: u32 = 0;
     let mut last_probe_at = Instant::now();
-    send_dataplane_probe(sock, tunn, client_id, &probe(), &mut out_buf).await?;
+    send_dataplane_probe(sock, tunn, client_id, aethernoize, &probe(), &mut out_buf).await?;
     let mut resend_at = last_probe_at + Duration::from_millis(700);
 
     loop {
@@ -454,7 +458,7 @@ async fn verify_dataplane(
             return Err(AetherError::from(WireGuardError::DataPlaneTimeout));
         }
         if now >= resend_at {
-            let _ = send_dataplane_probe(sock, tunn, client_id, &probe(), &mut out_buf).await;
+            let _ = send_dataplane_probe(sock, tunn, client_id, aethernoize, &probe(), &mut out_buf).await;
             last_probe_at = now;
             resend_at = now + Duration::from_millis(700);
         }
@@ -479,14 +483,14 @@ async fn verify_dataplane(
                             return Ok(elapsed);
                         }
                         let next_at = Instant::now().max(last_probe_at + DATAPLANE_PROBE_GAP);
-                        let _ = send_dataplane_probe(sock, tunn, client_id, &probe(), &mut out_buf).await;
+                        let _ = send_dataplane_probe(sock, tunn, client_id, aethernoize, &probe(), &mut out_buf).await;
                         last_probe_at = next_at;
                         resend_at = next_at + Duration::from_millis(700);
                     }
                     TunnResult::WriteToNetwork(pkt) => {
                         let mut v = pkt.to_vec();
                         inject_client_id(&mut v, client_id);
-                        let _ = sock.send(&v).await;
+                        let _ = aethernoize.send(sock, &v).await;
                     }
                     _ => {}
                 }
@@ -575,7 +579,7 @@ pub async fn verify_endpoint_keep_session(
     };
 
     log::trace!("[wg] sending init {} bytes to {}", init_packet.len(), peer);
-    sock.send(&init_packet).await?;
+    aethernoize.send(&sock, &init_packet).await?;
 
     let mut retry_index = 0usize;
     let mut timer = tokio::time::interval(TIMER_TICK);
@@ -606,7 +610,7 @@ pub async fn verify_endpoint_keep_session(
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake done in {:?}", elapsed);
                         if data_check {
-                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
+                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, aethernoize, local_ipv4, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 tunn: Arc::new(Mutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
@@ -627,11 +631,11 @@ pub async fn verify_endpoint_keep_session(
                         let mut pkt_vec = pkt.to_vec();
                         inject_client_id(&mut pkt_vec, &client_id);
                         log::trace!("[wg] sending response {} bytes", pkt_vec.len());
-                        sock.send(&pkt_vec).await?;
+                        aethernoize.send(&sock, &pkt_vec).await?;
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake success in {:?}", elapsed);
                         if data_check {
-                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
+                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, aethernoize, local_ipv4, start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 tunn: Arc::new(Mutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
@@ -667,7 +671,7 @@ pub async fn verify_endpoint_keep_session(
                             retry_index,
                             VERIFY_RETRY_DELAYS.len()
                         );
-                        sock.send(&init_packet).await?;
+                        aethernoize.send(&sock, &init_packet).await?;
                     }
                 }
 
@@ -676,7 +680,7 @@ pub async fn verify_endpoint_keep_session(
                         let mut pkt_vec = pkt.to_vec();
                         inject_client_id(&mut pkt_vec, &client_id);
                         log::trace!("[wg] timer generated {} byte handshake packet", pkt_vec.len());
-                        sock.send(&pkt_vec).await?;
+                        aethernoize.send(&sock, &pkt_vec).await?;
                     }
                     TunnResult::Err(e) => {
                         return Err(AetherError::from(WireGuardError::Timer(format!("{e:?}"))));

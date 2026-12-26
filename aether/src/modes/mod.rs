@@ -108,6 +108,11 @@ impl Listeners {
     }
 
     async fn serve(&self, stack: &netstack::StackHandle) -> std::convert::Infallible {
+        let handoff = crate::handoff::via().is_some();
+        if handoff {
+            crate::handoff::release_helper().await;
+        }
+        let _serving = crate::warped::serving(handoff);
         let http = async {
             match &self.http {
                 Some(listener) => socks::serve_http(listener, stack.clone()).await,
@@ -167,6 +172,9 @@ fn noize_config() -> noize::NoizeConfig {
 }
 
 fn aethernoize_config() -> aethernoize::AetherNoizeConfig {
+    if let Some(manual) = crate::warped::manual_config() {
+        return manual;
+    }
     let profile = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "balanced".to_string());
     log::info!("[+] aethernoize profile: {profile}");
     aethernoize::from_profile(&profile)

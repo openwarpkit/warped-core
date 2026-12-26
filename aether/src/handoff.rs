@@ -258,6 +258,10 @@ fn helper_slot() -> &'static tokio::sync::Mutex<Option<Helper>> {
     SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
+pub(crate) async fn release_helper() {
+    helper_slot().lock().await.take();
+}
+
 pub(crate) struct Session(());
 
 pub(crate) fn session() -> Session {

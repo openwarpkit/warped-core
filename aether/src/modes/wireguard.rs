@@ -91,6 +91,9 @@ fn wg_keepalive_secs() -> u16 {
 }
 
 fn wg_profile_candidates() -> Vec<(String, aethernoize::AetherNoizeConfig)> {
+    if let Some(manual) = crate::warped::manual_config() {
+        return vec![("manual".into(), manual)];
+    }
     let primary = crate::settings::var("AETHER_NOIZE").unwrap_or_else(|_| "balanced".to_string());
     log::info!("[+] aethernoize primary profile: {primary}");
 
@@ -254,7 +257,11 @@ pub(crate) async fn run_wireguard(
         if let Some(cached) = lastconn::load(&lastconn_path) {
             let ring = lastconn::usable_peers(&cached, lastconn::CARRIER_WIREGUARD);
             if !ring.is_empty() && want_quick_reconnect(&cached).await {
-                let profile = aethernoize::from_profile(&cached.profile);
+                let (name, profile) = candidates
+                    .iter()
+                    .find(|(name, _)| name == &cached.profile)
+                    .cloned()
+                    .unwrap_or_else(|| candidates[0].clone());
                 for peer in ring {
                     log::info!("[*] verifying cached WireGuard endpoint {peer} before reuse");
                     match wireguard::verify_endpoint(
@@ -276,7 +283,7 @@ pub(crate) async fn run_wireguard(
                                 "[+] cached endpoint {peer} still works (rtt {:?}); skipping scan",
                                 rtt
                             );
-                            quick = Some((peer, profile.clone(), cached.profile.clone()));
+                            quick = Some((peer, profile.clone(), name.clone()));
                             break;
                         }
                         Err(e) => {

@@ -15,6 +15,7 @@ pub mod fragment;
 pub mod handoff;
 pub mod https;
 pub mod lastconn;
+mod manual;
 pub mod masque;
 pub mod masque_h2;
 mod modes;
@@ -39,6 +40,7 @@ pub mod tls;
 pub mod tor;
 pub mod tunnelping;
 pub mod upstream;
+mod warped;
 pub mod wg_prober;
 pub mod wireguard;
 pub mod zerotrust;
@@ -101,7 +103,8 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         reporter.push(task);
     }
 
-    install_netstack_panic_guard();
+    static PANIC_GUARD: std::sync::Once = std::sync::Once::new();
+    PANIC_GUARD.call_once(install_netstack_panic_guard);
     tls::check_tls_options()?;
     sni::current()?;
     opener::current()?;

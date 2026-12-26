@@ -22,6 +22,7 @@ pub struct AetherNoizeConfig {
     pub junk_interval: Duration,
     pub handshake_delay: Duration,
     pub allow_zero_size: bool,
+    pub(crate) manual: Option<std::sync::Arc<crate::manual::Manual>>,
 }
 
 impl AetherNoizeConfig {
@@ -40,6 +41,7 @@ impl AetherNoizeConfig {
             jmax: 0,
             junk_interval: Duration::ZERO,
             handshake_delay: Duration::ZERO,
+            manual: None,
             allow_zero_size: false,
         }
     }
@@ -59,6 +61,7 @@ impl AetherNoizeConfig {
             jmax: 190,
             junk_interval: Duration::from_millis(3),
             handshake_delay: Duration::from_millis(5),
+            manual: None,
             allow_zero_size: false,
         }
     }
@@ -78,6 +81,7 @@ impl AetherNoizeConfig {
             jmax: 256,
             junk_interval: Duration::from_millis(2),
             handshake_delay: Duration::from_millis(8),
+            manual: None,
             allow_zero_size: false,
         }
     }
@@ -97,6 +101,7 @@ impl AetherNoizeConfig {
             jmax: 384,
             junk_interval: Duration::from_millis(1),
             handshake_delay: Duration::from_millis(12),
+            manual: None,
             allow_zero_size: false,
         }
     }
@@ -116,6 +121,7 @@ impl AetherNoizeConfig {
             jmax: 300,
             junk_interval: Duration::from_millis(2),
             handshake_delay: Duration::from_millis(10),
+            manual: None,
             allow_zero_size: false,
         }
     }
@@ -135,12 +141,13 @@ impl AetherNoizeConfig {
             jmax: 420,
             junk_interval: Duration::from_millis(1),
             handshake_delay: Duration::from_millis(16),
+            manual: None,
             allow_zero_size: true,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.jc > 0 || self.i1.is_some()
+        self.manual.is_some() || self.jc > 0 || self.i1.is_some()
     }
 }
 
@@ -315,7 +322,7 @@ async fn send_connected(sock: &UdpSocket, pkt: &[u8]) {
 }
 
 pub async fn apply_obfuscation(sock: &UdpSocket, _peer: SocketAddr, cfg: &AetherNoizeConfig) {
-    if !cfg.is_enabled() {
+    if cfg.manual.is_some() || !cfg.is_enabled() {
         return;
     }
 
@@ -372,7 +379,7 @@ pub async fn send_post_handshake_junk(
 }
 
 pub async fn send_keepalive_junk(sock: &UdpSocket, cfg: &AetherNoizeConfig) {
-    if !cfg.is_enabled() {
+    if cfg.manual.is_some() || !cfg.is_enabled() {
         return;
     }
 
