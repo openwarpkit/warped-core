@@ -599,18 +599,23 @@ async fn helper_upstream(cfg: &TunnelConfig, via: &Via) -> Result<Upstream> {
     }
 }
 
-async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
-    let upstream = helper_upstream(cfg, via).await?;
-    let fallback: IpAddr = "162.159.199.2".parse().expect("a static edge");
-    let mut candidates: Vec<SocketAddr> = LAST_BOOTSTRAP.lock().iter().copied().collect();
-    for port in [443u16, 8443, 4443, 8095] {
-        for ip in [cfg.peer.ip(), fallback] {
+fn bootstrap_candidates(peer: IpAddr, previous: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let fallback = IpAddr::from([162, 159, 199, 2]);
+    let mut candidates: Vec<_> = previous.into_iter().collect();
+    for port in [443, 1701, 8443, 4443, 8095] {
+        for ip in [peer, fallback] {
             let candidate = SocketAddr::new(ip, port);
             if !candidates.contains(&candidate) {
                 candidates.push(candidate);
             }
         }
     }
+    candidates
+}
+
+async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
+    let upstream = helper_upstream(cfg, via).await?;
+    let candidates = bootstrap_candidates(cfg.peer.ip(), *LAST_BOOTSTRAP.lock());
 
     let mut last_err = AetherError::Masque("handoff: no bootstrap tunnel came up".into());
     for (idx, h2_peer) in candidates.into_iter().enumerate() {
@@ -1410,4 +1415,30 @@ async fn run_with_bootstrap(
 
     drop(active_reader);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_retries_the_alternate_masque_port_on_both_edges() {
+        let peer = IpAddr::from([192, 0, 2, 10]);
+        let edge = IpAddr::from([162, 159, 199, 2]);
+        let list = bootstrap_candidates(peer, None);
+        assert_eq!(list[0], SocketAddr::new(peer, 443));
+        assert_eq!(list[1], SocketAddr::new(edge, 443));
+        assert_eq!(list[2], SocketAddr::new(peer, 1701));
+        assert_eq!(list[3], SocketAddr::new(edge, 1701));
+        assert_eq!(list.len(), 10);
+    }
+
+    #[test]
+    fn last_bootstrap_leads_without_duplicate_attempts() {
+        let edge = IpAddr::from([162, 159, 199, 2]);
+        let previous = SocketAddr::new(edge, 1701);
+        let list = bootstrap_candidates(edge, Some(previous));
+        let ports: Vec<_> = list.iter().map(SocketAddr::port).collect();
+        assert_eq!(ports, [1701, 443, 8443, 4443, 8095]);
+    }
 }
