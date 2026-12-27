@@ -446,14 +446,14 @@ async fn bind_direct_udp(peer: SocketAddr) -> Result<UdpSocket> {
     quic::bind_udp_fast(quic::bind_addr_for(&peer)).await
 }
 
-struct BootstrapH2 {
+struct Bootstrap {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
     ctrl_tx: mpsc::Sender<Control>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
-impl BootstrapH2 {
+impl Bootstrap {
     async fn close_gracefully(mut self) {
         let _ = self.ctrl_tx.try_send(Control::Close);
         let _ = tokio::time::timeout(Duration::from_millis(250), &mut self.task).await;
@@ -461,7 +461,7 @@ impl BootstrapH2 {
     }
 }
 
-impl Drop for BootstrapH2 {
+impl Drop for Bootstrap {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -613,8 +613,84 @@ fn bootstrap_candidates(peer: IpAddr, previous: Option<SocketAddr>) -> Vec<Socke
     candidates
 }
 
-async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
+fn local_udp_helper(proxy: &Upstream) -> bool {
+    proxy.kind == crate::upstream::Kind::Socks5
+        && proxy.host == "127.0.0.1"
+        && proxy.user.as_ref().is_some_and(|user| !user.is_empty())
+        && proxy
+            .password
+            .as_ref()
+            .is_some_and(|password| !password.is_empty())
+}
+
+async fn udp_bootstrap(cfg: &TunnelConfig, peer: SocketAddrV4) -> Result<Bootstrap> {
+    let local = cfg.local_ipv4;
+    let (socket, target, guard) = crate::upstream::bind_via_upstream(cfg.peer).await?;
+    if !target.ip().is_loopback() || target == cfg.peer {
+        return Err(HandoffError::BadProxy.into());
+    }
+    cfg.opener
+        .send(&socket, target, quic::QUIC_V2_BAIT_WAIT, 2)
+        .await;
+    Ok(spawn_udp_bootstrap(socket, guard, peer, local))
+}
+
+fn spawn_udp_bootstrap(
+    socket: UdpSocket,
+    guard: crate::upstream::DetourGuard,
+    peer: SocketAddrV4,
+    local: Ipv4Addr,
+) -> Bootstrap {
+    let (channels, internals) = quic::channels();
+    let (mut outgoing, incoming, mut control) = internals.into_parts();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        let mut client_port = None;
+        let mut buf = vec![0u8; 65535];
+        loop {
+            tokio::select! {
+                biased;
+                _ = control.recv() => break,
+                frame = outgoing.recv() => {
+                    let Some(frame) = frame else { break };
+                    let Some((src, sp, dst, dp, payload)) = parse_ipv4_udp(&frame) else { continue };
+                    if src != local || dst != *peer.ip() || dp != peer.port() { continue; }
+                    client_port = Some(sp);
+                    socket.send(payload).await?;
+                }
+                received = socket.recv(&mut buf) => {
+                    let len = received?;
+                    let Some(port) = client_port else { continue };
+                    if len > 65507 { continue; }
+                    let reply = build_ipv4_udp(*peer.ip(), peer.port(), local, port, &buf[..len]);
+                    if incoming.send(reply).await.is_err() { break; }
+                }
+            }
+        }
+        Ok(())
+    });
+    Bootstrap {
+        outbound_tx: channels.outbound_tx,
+        inbound_rx: channels.inbound_rx,
+        ctrl_tx: channels.ctrl_tx,
+        task,
+    }
+}
+
+async fn open_bootstrap(cfg: &TunnelConfig, via: &Via) -> Result<Bootstrap> {
     let upstream = helper_upstream(cfg, via).await?;
+    if crate::warped::udp_handoff()
+        && matches!(via, Via::Proxy(_))
+        && local_udp_helper(&upstream)
+        && FAILURES.load(Ordering::Relaxed) == 0
+    {
+        if let SocketAddr::V4(peer) = cfg.peer {
+            let path = crate::upstream::through(upstream.clone(), udp_bootstrap(cfg, peer));
+            if let Ok(Ok(udp)) = tokio::time::timeout(Duration::from_secs(3), path).await {
+                return Ok(udp);
+            }
+        }
+    }
     let candidates = bootstrap_candidates(cfg.peer.ip(), *LAST_BOOTSTRAP.lock());
 
     let mut last_err = AetherError::Masque("handoff: no bootstrap tunnel came up".into());
@@ -638,7 +714,7 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
             upstream.clone(),
             masque_h2::run(h2_cfg, internals, None, Some(ready_tx)),
         ));
-        let mut bootstrap = BootstrapH2 {
+        let mut bootstrap = Bootstrap {
             outbound_tx: chans.outbound_tx,
             inbound_rx: chans.inbound_rx,
             ctrl_tx: chans.ctrl_tx,
@@ -848,7 +924,7 @@ pub(crate) async fn run(
     }
     wait_before_retry(&via).await;
     let mut migrated = false;
-    let outcome = match open_bootstrap_h2(&cfg, &via).await {
+    let outcome = match open_bootstrap(&cfg, &via).await {
         Ok(h2) => {
             if cfg.ech_config_list.is_some() {
                 if let Some(fresh) = tls::session_ech() {
@@ -870,7 +946,7 @@ async fn run_with_bootstrap(
     internals: Internals,
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
     ready_tx: Option<oneshot::Sender<()>>,
-    mut h2: BootstrapH2,
+    mut h2: Bootstrap,
     migrated: &mut bool,
 ) -> Result<()> {
     let peer = cfg.peer;
@@ -1420,6 +1496,54 @@ async fn run_with_bootstrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_bootstrap_only_relays_its_gateway_and_stops_on_close() {
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.connect(relay.local_addr().unwrap()).await.unwrap();
+        relay.connect(sender.local_addr().unwrap()).await.unwrap();
+        let peer = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 4), 4500);
+        let local = Ipv4Addr::new(192, 0, 2, 2);
+        let mut bootstrap = spawn_udp_bootstrap(sender, Default::default(), peer, local);
+        let port = 42123;
+        for (dst, payload) in [(443, b"skip"), (4500, b"test")] {
+            let packet = build_ipv4_udp(local, port, *peer.ip(), dst, payload);
+            bootstrap.outbound_tx.send(packet).await.unwrap();
+        }
+        let mut buf = [0; 64];
+        let len = tokio::time::timeout(Duration::from_secs(2), relay.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], b"test");
+        relay.send(b"reply").await.unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(2), bootstrap.inbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_ipv4_udp(&packet),
+            Some((*peer.ip(), peer.port(), local, port, &b"reply"[..]))
+        );
+        let sender = bootstrap.outbound_tx.clone();
+        bootstrap.close_gracefully().await;
+        tokio::time::timeout(Duration::from_secs(2), sender.closed())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn only_authenticated_local_socks_can_bootstrap_udp() {
+        for (url, expected) in [
+            ("socks5://client:key@127.0.0.1:1234", true),
+            ("socks5://127.0.0.1:1234", false),
+            ("http://client:key@127.0.0.1:1234", false),
+            ("socks5://client:key@192.0.2.1:1234", false),
+        ] {
+            assert_eq!(local_udp_helper(&Upstream::parse(url).unwrap()), expected);
+        }
+    }
 
     #[test]
     fn bootstrap_retries_the_alternate_masque_port_on_both_edges() {

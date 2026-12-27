@@ -28,10 +28,13 @@ static ACTIVE: Mutex<Option<Arc<Context>>> = Mutex::new(None);
 struct Request {
     arguments: Vec<String>,
     manual: Option<Parameters>,
+    #[serde(default)]
+    udp_handoff: bool,
 }
 
 struct Context {
     state: AtomicI64,
+    udp_handoff: bool,
     manual: Option<Arc<Manual>>,
 }
 
@@ -59,6 +62,13 @@ pub(crate) fn serving(handoff: bool) -> Serving {
             .store(if handoff { MIGRATED } else { READY }, Ordering::Release);
     }
     Serving(context)
+}
+
+pub(crate) fn udp_handoff() -> bool {
+    ACTIVE
+        .lock()
+        .as_ref()
+        .is_some_and(|session| session.udp_handoff)
 }
 
 pub(crate) fn manual_config() -> Option<AetherNoizeConfig> {
@@ -151,6 +161,7 @@ fn start(payload: &[u8]) -> i64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let context = Arc::new(Context {
         state: AtomicI64::new(STARTING),
+        udp_handoff: request.udp_handoff,
         manual,
     });
     let (cancel, cancelled) = oneshot::channel();
