@@ -369,6 +369,7 @@ pub(crate) async fn run_wireguard(
                             .map_err(|_| AetherError::from(TunnelError::BadPeer(p.to_string())))?;
                         log::info!("[+] using forced peer {peer} (probe skipped)");
 
+                        crate::warped::stage(crate::warped::Stage::Handshake);
                         let mut chosen = None;
                         for (name, profile) in &candidates {
                             log::info!(
@@ -408,6 +409,7 @@ pub(crate) async fn run_wireguard(
                                 log::warn!(
                                     "[-] forced peer {peer} failed with every aethernoize profile; retrying shortly"
                                 );
+                                crate::warped::stage(crate::warped::Stage::GatewayTimeout);
                                 tokio::time::sleep(wg_reconnect_delay()).await;
                                 continue;
                             }
@@ -415,9 +417,11 @@ pub(crate) async fn run_wireguard(
                     } else {
                         let excluded: HashSet<SocketAddr> =
                             endpoint_cooldowns.keys().copied().collect();
+                        crate::warped::stage(crate::warped::Stage::Scan);
                         match hunt_wg_peer(&identity, &candidates, &mode_str, ip, &excluded).await {
                             Ok(v) => v,
                             Err(e) => {
+                                crate::warped::stage(crate::warped::Stage::NoEndpoint);
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
                                 tokio::time::sleep(wg_reconnect_delay()).await;
                                 continue;
@@ -428,6 +432,7 @@ pub(crate) async fn run_wireguard(
             }
         };
 
+        crate::warped::stage(crate::warped::Stage::Handshake);
         log::info!("[+] using cloudflare edge {peer}");
 
         if forced.is_none() {
@@ -456,7 +461,10 @@ pub(crate) async fn run_wireguard(
         .await
         {
             Ok(()) => log::warn!("[-] WireGuard tunnel closed; reconnecting"),
-            Err(e) => log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting"),
+            Err(e) => {
+                crate::warped::stage(crate::warped::Stage::WireguardFailure);
+                log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting");
+            }
         }
         consecutive_fails_on_peer = count_tunnel_end(consecutive_fails_on_peer, started.elapsed());
 

@@ -32,8 +32,28 @@ struct Request {
     udp_handoff: bool,
 }
 
+#[derive(Clone, Copy)]
+#[repr(i64)]
+pub(crate) enum Stage {
+    Register = 16,
+    Scan = 17,
+    Handshake = 18,
+    NoEndpoint = 19,
+    GatewayTimeout = 20,
+    MasqueFailure = 21,
+    WireguardFailure = 22,
+}
+
+pub(crate) fn stage(value: Stage) {
+    if let Some(ctx) = ACTIVE.lock().as_ref() {
+        ctx.progress.store(value as i64, Ordering::Release);
+    }
+}
+
 struct Context {
     state: AtomicI64,
+    progress: AtomicI64,
+    doh: Option<Arc<crate::doh::Resolver>>,
     udp_handoff: bool,
     manual: Option<Arc<Manual>>,
 }
@@ -62,6 +82,21 @@ pub(crate) fn serving(handoff: bool) -> Serving {
             .store(if handoff { MIGRATED } else { READY }, Ordering::Release);
     }
     Serving(context)
+}
+
+pub(crate) fn doh() -> Option<Arc<crate::doh::Resolver>> {
+    ACTIVE.lock().as_ref().and_then(|ctx| ctx.doh.clone())
+}
+
+pub(crate) fn active() -> bool {
+    ACTIVE.lock().is_some()
+}
+
+pub(crate) fn ready() -> bool {
+    ACTIVE
+        .lock()
+        .as_ref()
+        .is_some_and(|ctx| matches!(ctx.state.load(Ordering::Acquire), READY | MIGRATED))
 }
 
 pub(crate) fn udp_handoff() -> bool {
@@ -148,8 +183,11 @@ fn start(payload: &[u8]) -> i64 {
     if active.is_some() {
         return -1;
     }
-    let Ok(request) = serde_json::from_slice::<Request>(payload) else {
+    let Ok(mut request) = serde_json::from_slice::<Request>(payload) else {
         return -2;
+    };
+    let Ok(doh) = crate::doh::Resolver::take_from(&mut request.arguments) else {
+        return -15;
     };
     let manual = match request.manual {
         Some(fields) => match Manual::compile(fields) {
@@ -161,6 +199,8 @@ fn start(payload: &[u8]) -> i64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let context = Arc::new(Context {
         state: AtomicI64::new(STARTING),
+        progress: AtomicI64::new(0),
+        doh,
         udp_handoff: request.udp_handoff,
         manual,
     });
@@ -196,7 +236,16 @@ fn snapshot(id: i64) -> [i64; 5] {
     if state < 0 {
         return [FAILED, 0, 0, 0, -state];
     }
-    if matches!(state, STARTING | STOPPED) {
+    if state == STARTING {
+        return [
+            state,
+            0,
+            0,
+            0,
+            session.context.progress.swap(0, Ordering::AcqRel),
+        ];
+    }
+    if state == STOPPED {
         return [state, 0, 0, 0, 0];
     }
     let stats = crate::stats::snapshot();
@@ -205,7 +254,16 @@ fn snapshot(id: i64) -> [i64; 5] {
         i64::from(state == MIGRATED),
         stats.up as i64,
         stats.down as i64,
-        0,
+        if session
+            .context
+            .doh
+            .as_ref()
+            .is_some_and(|resolver| resolver.take_failure())
+        {
+            15
+        } else {
+            0
+        },
     ]
 }
 

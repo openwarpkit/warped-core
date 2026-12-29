@@ -183,8 +183,13 @@ pub(crate) fn check_setting() -> Result<()> {
         return Err(HandoffError::NeedsHttp3.into());
     }
     match &via {
-        Via::Proxy(_) if crate::upstream::configured().is_some() => {
-            return Err(HandoffError::ProxyWithUpstream.into());
+        Via::Proxy(raw) => {
+            if let Some(entry) = crate::upstream::configured() {
+                let helper = Upstream::parse(raw)?;
+                if !crate::warped::udp_handoff() || !local_handoff_pair(&helper, &entry) {
+                    return Err(HandoffError::ProxyWithUpstream.into());
+                }
+            }
         }
         Via::Region(_) if crate::psiphon::binary().is_none() => {
             return Err(HandoffError::NoPsiphon(crate::psiphon::install_hint()).into());
@@ -611,6 +616,15 @@ fn bootstrap_candidates(peer: IpAddr, previous: Option<SocketAddr>) -> Vec<Socke
         }
     }
     candidates
+}
+
+fn local_handoff_pair(helper: &Upstream, entry: &Upstream) -> bool {
+    local_udp_helper(helper)
+        && helper.port != 0
+        && entry.kind == crate::upstream::Kind::Socks5
+        && entry.host == "127.0.0.1"
+        && entry.port != 0
+        && entry.port != helper.port
 }
 
 fn local_udp_helper(proxy: &Upstream) -> bool {
@@ -1531,6 +1545,24 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), sender.closed())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn entry_and_handoff_must_use_distinct_local_socks_listeners() {
+        let helper = Upstream::parse("socks5://client:key@127.0.0.1:4200").unwrap();
+        let entry = Upstream::parse("socks5://127.0.0.1:4201").unwrap();
+        assert!(local_handoff_pair(&helper, &entry));
+        assert!(!local_handoff_pair(&entry, &helper));
+        assert!(!local_handoff_pair(&helper, &helper));
+        for bad in [
+            "http://127.0.0.1:4201",
+            "socks5://192.0.2.1:4201",
+            "socks5://localhost:4201",
+        ] {
+            let not_local = Upstream::parse(bad).unwrap();
+            assert!(!local_handoff_pair(&helper, &not_local));
+            assert!(!local_handoff_pair(&not_local, &entry));
+        }
     }
 
     #[test]

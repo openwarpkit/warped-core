@@ -623,6 +623,35 @@ pub fn real_source(local: SocketAddr, observed: SocketAddr) -> SocketAddr {
     }
 }
 
+pub(crate) fn local_target(ip: IpAddr, native: bool) -> Result<bool> {
+    let ip = ip.to_canonical();
+    let local = crate::routing::is_private(ip);
+    if native && (local || ip.is_multicast()) {
+        return Err(UpstreamError::RequestRefused(2).into());
+    }
+    Ok(local)
+}
+
+#[cfg(test)]
+mod entry_tests {
+    #[test]
+    fn native_routes_reject_local_gateways_instead_of_bypassing_the_proxy() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "::1",
+            "::ffff:192.168.1.2",
+            "fc00::a",
+            "fe80::1",
+        ] {
+            let ip = ip.parse().unwrap();
+            assert!(super::local_target(ip, true).is_err());
+            assert!(super::local_target(ip, false).unwrap());
+        }
+        assert!(!super::local_target("1.1.1.1".parse().unwrap(), true).unwrap());
+    }
+}
+
 pub async fn attach_detour(socket: &UdpSocket, peer: SocketAddr) -> Result<DetourGuard> {
     match configured() {
         Some(proxy) => attach_detour_via(&proxy, socket, peer).await,
@@ -635,7 +664,7 @@ async fn attach_detour_via(
     socket: &UdpSocket,
     peer: SocketAddr,
 ) -> Result<DetourGuard> {
-    if crate::routing::is_private(peer.ip()) {
+    if local_target(peer.ip(), crate::warped::active())? {
         log::debug!("[*] {peer} is local, reaching it without the upstream proxy");
         return Ok(DetourGuard::default());
     }

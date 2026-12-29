@@ -133,6 +133,7 @@ pub(crate) async fn enrol_zero_trust(base: &str) {
 }
 
 async fn provision_account() -> Result<account::Identity> {
+    crate::warped::stage(crate::warped::Stage::Register);
     match zerotrust::TeamSettings::from_env() {
         Some(settings) => {
             log::info!(

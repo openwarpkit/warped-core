@@ -233,6 +233,9 @@ pub(crate) async fn run_masque(
             }
         }
 
+        if forced.is_none() {
+            crate::warped::stage(crate::warped::Stage::Scan);
+        }
         let peer = if let Some(p) = quick_peer.take() {
             p
         } else {
@@ -278,6 +281,7 @@ pub(crate) async fn run_masque(
                             log::warn!(
                                 "[-] no usable MASQUE gateway found: {e}; rescanning shortly"
                             );
+                            crate::warped::stage(crate::warped::Stage::NoEndpoint);
                             strikes.forgive();
                             tokio::time::sleep(masque_reconnect_delay()).await;
                             continue;
@@ -303,6 +307,7 @@ pub(crate) async fn run_masque(
 
         last_good_peer = Some(peer);
         strikes.using(peer);
+        crate::warped::stage(crate::warped::Stage::Handshake);
 
         let started = Instant::now();
         let ended = match &gool_inner {
@@ -321,6 +326,9 @@ pub(crate) async fn run_masque(
             }
         };
         strikes.ended(started.elapsed());
+        if ended.is_err() {
+            crate::warped::stage(crate::warped::Stage::MasqueFailure);
+        }
         if forced.is_some() {
             reconsider_opener(&ended, started.elapsed());
         }

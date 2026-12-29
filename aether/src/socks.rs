@@ -117,7 +117,10 @@ pub fn set_gateway_proxy(address: &str) {
 static ROUTES: parking_lot::Mutex<Option<Arc<RuleSet>>> = parking_lot::Mutex::new(None);
 
 fn routes() -> Arc<RuleSet> {
-    ROUTES.lock().get_or_insert_with(|| Arc::new(RuleSet::from_env())).clone()
+    ROUTES
+        .lock()
+        .get_or_insert_with(|| Arc::new(RuleSet::from_env()))
+        .clone()
 }
 
 pub(crate) fn clear_profile() {
@@ -548,6 +551,11 @@ async fn handle_client(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
         .await
         .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
 
+    if cmd == CMD_CONNECT {
+        if let Some(resolver) = doh_target(&target, port) {
+            return serve_doh_tcp(sock, resolver).await;
+        }
+    }
     match cmd {
         CMD_CONNECT => handle_connect(sock, stack, target, port).await,
         CMD_UDP_ASSOCIATE => handle_udp_associate(sock, stack, target).await,
@@ -653,6 +661,29 @@ async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
 }
 
 pub(crate) async fn dns_resolve(stack: &StackHandle, name: &str) -> Result<IpAddr> {
+    if crate::warped::ready() {
+        if let Some(resolver) = crate::warped::doh().filter(|r| !r.is_bootstrap(name)) {
+            for qtype in [QTYPE_A, QTYPE_AAAA] {
+                let (q, id) = crate::dns::build_query(name, qtype);
+                let response = resolver.query(&q).await.ok_or(SocksError::DnsTimeout)?;
+                if !dns_response_matches(&response, id, name, qtype) {
+                    return Err(SocksError::DnsTimeout.into());
+                }
+                match dns_rcode(&response) {
+                    Some(0) => {
+                        if let Some(ip) = parse_dns_answer(&response, qtype) {
+                            return Ok(ip);
+                        }
+                    }
+                    Some(RCODE_NXDOMAIN) => {
+                        return Err(SocksError::NoSuchName(name.to_owned()).into())
+                    }
+                    _ => return Err(SocksError::DnsTimeout.into()),
+                }
+            }
+            return Err(SocksError::NoRecord(name.to_owned()).into());
+        }
+    }
     let udp = stack.open_udp().await?;
     let (sender, mut from_stack) = udp.into_split();
     let outcome = resolve_preferring_v4(&sender, &mut from_stack, name).await;
@@ -725,7 +756,13 @@ async fn dns_exchange(
             continue;
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let bootstrap = crate::warped::doh().is_some_and(|r| r.is_bootstrap(name));
+        let limit = if bootstrap {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_secs(5)
+        };
+        let deadline = tokio::time::Instant::now() + limit;
 
         loop {
             let resp = match tokio::time::timeout_at(deadline, from_stack.recv()).await {
@@ -961,6 +998,59 @@ async fn admit(mut sock: TcpStream, target: &Target, port: u16) -> Result<Option
     }))
 }
 
+fn doh_target(target: &Target, port: u16) -> Option<Arc<crate::doh::Resolver>> {
+    if port != DNS_PORT || !matches!(target, Target::Ip(ip) if *ip == crate::doh::VIRTUAL) {
+        return None;
+    }
+    crate::warped::doh()
+}
+
+async fn serve_doh_tcp(mut sock: TcpStream, resolver: Arc<crate::doh::Resolver>) -> Result<()> {
+    reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
+    loop {
+        let next = async {
+            let size = sock.read_u16().await? as usize;
+            let mut q = vec![0; size];
+            sock.read_exact(&mut q).await?;
+            let answer = resolver
+                .query(&q)
+                .await
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            sock.write_u16(answer.len() as u16).await?;
+            sock.write_all(&answer).await
+        };
+        if !matches!(
+            tokio::time::timeout(DNS_OVER_TCP_TIMEOUT, next).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(());
+        }
+    }
+}
+
+type DnsTasks = tokio::task::JoinSet<Option<Vec<u8>>>;
+
+async fn handle_doh_udp(
+    target: &Target,
+    port: u16,
+    query: &[u8],
+    tasks: &mut DnsTasks,
+    relay: &UdpSocket,
+    from: SocketAddr,
+) -> bool {
+    let Some(resolver) = doh_target(target, port) else {
+        return false;
+    };
+    if tasks.len() < DNS_MAX_IN_FLIGHT {
+        let query = query.to_vec();
+        tasks.spawn(async move { resolver.query(&query).await });
+    } else if let Some(answer) = resolver.refused(query) {
+        let source = SocketAddr::new(crate::doh::VIRTUAL, DNS_PORT);
+        let _ = relay.send_to(&build_udp_reply(source, &answer), from).await;
+    }
+    true
+}
+
 async fn handle_connect(
     sock: TcpStream,
     stack: StackHandle,
@@ -1105,6 +1195,9 @@ where
         return Err(AetherError::from(SocksError::NotCarried));
     }
 
+    if let Some(resolver) = doh_target(&target, port) {
+        return serve_doh_tcp(sock, resolver).await;
+    }
     let admitted = if rules {
         admit(sock, &target, port).await?
     } else {
@@ -1198,6 +1291,7 @@ where
     let (answers_tx, mut answers_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
     let in_flight = Arc::new(Semaphore::new(DNS_MAX_IN_FLIGHT));
 
+    let mut doh_tasks = DnsTasks::new();
     let mut client: Option<SocketAddr> = None;
     let mut refused: u64 = 0;
     let mut dropped_udp: u64 = 0;
@@ -1207,6 +1301,12 @@ where
 
     loop {
         tokio::select! {
+            response = doh_tasks.join_next(), if !doh_tasks.is_empty() => {
+                if let (Some(Ok(Some(answer))), Some(dest)) = (response,client) {
+                    let source = SocketAddr::new(crate::doh::VIRTUAL, DNS_PORT);
+                    let _ = relay.send_to(&build_udp_reply(source, &answer), dest).await;
+                }
+            }
             r = relay.recv_from(&mut cbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => break };
                 if !udp_source_allowed(expected_ip, client, from) {
@@ -1228,6 +1328,9 @@ where
                     continue;
                 };
 
+                if handle_doh_udp(&dst, dst_port, &payload, &mut doh_tasks, &relay, from).await {
+                    continue;
+                }
                 let action = if rules {
                     routes().decide(host_of(&dst), dst_port)
                 } else {
@@ -1708,6 +1811,7 @@ async fn handle_udp_associate(
 
     let direct_relay = crate::egress::udp_bind("0.0.0.0:0".parse().expect("a wildcard address"))?;
 
+    let mut doh_tasks = DnsTasks::new();
     let mut client: Option<SocketAddr> = None;
     let mut refused: u64 = 0;
     let mut cbuf = vec![0u8; 65535];
@@ -1716,6 +1820,12 @@ async fn handle_udp_associate(
 
     loop {
         tokio::select! {
+            response = doh_tasks.join_next(), if !doh_tasks.is_empty() => {
+                if let (Some(Ok(Some(answer))), Some(dest)) = (response,client) {
+                    let source = SocketAddr::new(crate::doh::VIRTUAL, DNS_PORT);
+                    let _ = relay.send_to(&build_udp_reply(source, &answer), dest).await;
+                }
+            }
             r = relay.recv_from(&mut cbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => break };
                 if !udp_source_allowed(expected_ip, client, from) {
@@ -1734,6 +1844,9 @@ async fn handle_udp_associate(
                 }
                 if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
                     let dst_port = payload.0;
+                    if handle_doh_udp(&dst, dst_port, &payload.1, &mut doh_tasks, &relay, from).await {
+                        continue;
+                    }
 
                     match routes().decide(host_of(&dst), dst_port) {
                         Action::Block => {
