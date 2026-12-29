@@ -587,10 +587,9 @@ impl Drop for DetourGuard {
 }
 
 fn forget_detour(client: SocketAddr, id: u64) {
-    if let Ok(mut map) = detours().lock() {
-        if map.get(&client).is_some_and(|detour| detour.id == id) {
-            map.remove(&client);
-        }
+    let mut map = detours().lock();
+    if map.get(&client).is_some_and(|detour| detour.id == id) {
+        map.remove(&client);
     }
 }
 
@@ -599,27 +598,25 @@ fn next_detour_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn detours() -> &'static std::sync::Mutex<std::collections::HashMap<SocketAddr, Detour>> {
+fn detours() -> &'static parking_lot::Mutex<std::collections::HashMap<SocketAddr, Detour>> {
     static DETOURS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<SocketAddr, Detour>>,
+        parking_lot::Mutex<std::collections::HashMap<SocketAddr, Detour>>,
     > = std::sync::OnceLock::new();
-    DETOURS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    DETOURS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
 pub fn relay_target(local: SocketAddr, intended: SocketAddr) -> SocketAddr {
-    match detours().lock() {
-        Ok(map) => map.get(&local).map(|d| d.shim).unwrap_or(intended),
-        Err(_) => intended,
-    }
+    detours()
+        .lock()
+        .get(&local)
+        .map(|d| d.shim)
+        .unwrap_or(intended)
 }
 
 pub fn real_source(local: SocketAddr, observed: SocketAddr) -> SocketAddr {
-    match detours().lock() {
-        Ok(map) => match map.get(&local) {
-            Some(detour) if detour.shim == observed => detour.peer,
-            _ => observed,
-        },
-        Err(_) => observed,
+    match detours().lock().get(&local) {
+        Some(detour) if detour.shim == observed => detour.peer,
+        _ => observed,
     }
 }
 
@@ -680,7 +677,8 @@ async fn attach_detour_via(
     let shim_address = shim.local_addr()?;
     let id = next_detour_id();
 
-    if let Ok(mut map) = detours().lock() {
+    {
+        let mut map = detours().lock();
         map.insert(
             client,
             Detour {
