@@ -18,7 +18,11 @@ use crate::{account, exitloc, masque_h2, prober, quic, tls};
 
 const MASQUE_DATAGRAM_OVERHEAD: usize = quic::MAX_DATAGRAM_SIZE - TUNNEL_MTU;
 
-fn mim_inner_budget(outer_mtu: usize, inner_peer: SocketAddr, h2: bool) -> (usize, usize) {
+pub(super) fn mim_inner_budget(
+    outer_mtu: usize,
+    inner_peer: SocketAddr,
+    h2: bool,
+) -> (usize, usize) {
     if h2 {
         let mtu = outer_mtu.saturating_sub(100).clamp(576, 1500);
         return (quic::MAX_DATAGRAM_SIZE, mtu);

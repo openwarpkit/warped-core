@@ -42,12 +42,23 @@ pub(crate) enum Stage {
     GatewayTimeout = 20,
     MasqueFailure = 21,
     WireguardFailure = 22,
+    HandshakeReply = 23,
+    HandoffFailed = 24,
 }
 
 pub(crate) fn stage(value: Stage) {
     if let Some(ctx) = ACTIVE.lock().as_ref() {
-        ctx.progress.store(value as i64, Ordering::Release);
+        store_stage(&ctx.progress, value);
     }
+}
+
+fn store_stage(progress: &AtomicI64, stage: Stage) {
+    if matches!(stage, Stage::MasqueFailure)
+        && progress.load(Ordering::Acquire) == Stage::HandoffFailed as i64
+    {
+        return;
+    }
+    progress.store(stage as i64, Ordering::Release);
 }
 
 struct Context {
@@ -406,5 +417,23 @@ mod tests {
         }
         verifier.abort();
         let _ = verifier.await;
+    }
+}
+
+#[cfg(test)]
+mod handoff_events {
+    use super::*;
+
+    #[test]
+    fn failed_handoff_is_not_overwritten_by_transport_teardown() {
+        let progress = AtomicI64::new(0);
+        store_stage(&progress, Stage::HandshakeReply);
+        assert_eq!(progress.swap(0, Ordering::AcqRel), 23);
+        store_stage(&progress, Stage::HandoffFailed);
+        store_stage(&progress, Stage::MasqueFailure);
+        assert_eq!(progress.swap(0, Ordering::AcqRel), 24);
+        store_stage(&progress, Stage::Handshake);
+        store_stage(&progress, Stage::MasqueFailure);
+        assert_eq!(progress.swap(0, Ordering::AcqRel), 21);
     }
 }

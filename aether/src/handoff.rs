@@ -919,6 +919,12 @@ async fn flush_direct(
     Ok(total)
 }
 
+enum Transfer {
+    Bootstrap,
+    Switching,
+    Complete,
+}
+
 pub(crate) async fn run(
     mut cfg: TunnelConfig,
     internals: Internals,
@@ -937,7 +943,7 @@ pub(crate) async fn run(
         ));
     }
     wait_before_retry(&via).await;
-    let mut migrated = false;
+    let mut transfer = Transfer::Bootstrap;
     let outcome = match open_bootstrap(&cfg, &via).await {
         Ok(h2) => {
             if cfg.ech_config_list.is_some() {
@@ -945,11 +951,14 @@ pub(crate) async fn run(
                     cfg.ech_config_list = Some(fresh);
                 }
             }
-            run_with_bootstrap(cfg, internals, addr_tx, ready_tx, h2, &mut migrated).await
+            run_with_bootstrap(cfg, internals, addr_tx, ready_tx, h2, &mut transfer).await
         }
         Err(e) => Err(e),
     };
-    if !migrated {
+    if matches!(transfer, Transfer::Switching) {
+        crate::warped::stage(crate::warped::Stage::HandoffFailed);
+    }
+    if !matches!(transfer, Transfer::Complete) {
         FAILURES.fetch_add(1, Ordering::Relaxed);
     }
     outcome
@@ -961,7 +970,7 @@ async fn run_with_bootstrap(
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
     ready_tx: Option<oneshot::Sender<()>>,
     mut h2: Bootstrap,
-    migrated: &mut bool,
+    transfer: &mut Transfer,
 ) -> Result<()> {
     let peer = cfg.peer;
     let peer_v4 = match peer.ip() {
@@ -1127,6 +1136,8 @@ async fn run_with_bootstrap(
         ));
     }
 
+    *transfer = Transfer::Switching;
+    crate::warped::stage(crate::warped::Stage::HandshakeReply);
     let Some(sid) = req_stream else {
         h2.close_gracefully().await;
         return Err(AetherError::Masque("handoff: no connect-ip stream".into()));
@@ -1358,7 +1369,7 @@ async fn run_with_bootstrap(
 
     h2.close_gracefully().await;
 
-    *migrated = true;
+    *transfer = Transfer::Complete;
     BEFORE_THE_MOVE.store(FAILURES.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     quic::log_or_debug(
         quiet,

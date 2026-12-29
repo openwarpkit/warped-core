@@ -589,6 +589,16 @@ pub(crate) async fn run_masque_tunnel(
     let h2 = masque_h2::enabled();
     let dial = if h2 { masque_h2::h2_peer(peer) } else { peer };
 
+    let entry = !h2
+        && crate::warped::active()
+        && crate::upstream::configured().is_some_and(|proxy| {
+            proxy.kind == crate::upstream::Kind::Socks5 && proxy.host == "127.0.0.1"
+        });
+    let (datagram, mtu) = if entry {
+        super::mim::mim_inner_budget(super::TUNNEL_MTU, dial, h2)
+    } else {
+        (quic::MAX_DATAGRAM_SIZE, masque_tunnel_mtu())
+    };
     let mut hop = establish_masque(
         identity,
         Hop {
@@ -596,8 +606,8 @@ pub(crate) async fn run_masque_tunnel(
             ech,
             noize,
             h2,
-            mtu: masque_tunnel_mtu(),
-            datagram: quic::MAX_DATAGRAM_SIZE,
+            mtu,
+            datagram,
             outer: true,
             startup: masque_startup_timeout(),
             label: "masque",

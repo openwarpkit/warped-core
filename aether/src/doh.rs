@@ -8,6 +8,8 @@ use tokio::sync::Semaphore;
 pub(crate) const VIRTUAL: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
 const MIME: &str = "application/dns-message";
 const MAX: usize = u16::MAX as usize;
+const RCODE_SERVFAIL: u8 = 2;
+const RCODE_REFUSED: u8 = 5;
 
 pub(crate) struct Resolver {
     url: Url,
@@ -36,8 +38,9 @@ impl Resolver {
             return Err(());
         }
         let url = Url::parse(raw).map_err(|_| ())?;
+        let host = authority.split(':').next().ok_or(())?;
         if url.scheme() != "https"
-            || url.host_str().is_none()
+            || !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
             || url.password().is_some()
             || !url.username().is_empty()
             || matches!(url.port(), Some(0 | 53))
@@ -136,7 +139,15 @@ impl Resolver {
             }
             bytes.extend_from_slice(&chunk);
         }
-        restore_reply(query, end, bytes)
+        self.accept_reply(query, end, bytes)
+    }
+
+    fn accept_reply(&self, query: &[u8], end: usize, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let answer = restore_reply(query, end, bytes)?;
+        if matches!(answer[3] & 0x0f, RCODE_SERVFAIL | RCODE_REFUSED) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        Some(answer)
     }
 }
 
@@ -176,7 +187,7 @@ fn restore_reply(query: &[u8], end: usize, mut answer: Vec<u8>) -> Option<Vec<u8
 fn failed_reply(query: &[u8], end: usize) -> Vec<u8> {
     let mut result = query[..end].to_vec();
     result[2] = 0x80 | (query[2] & 1);
-    result[3] = 0x82;
+    result[3] = 0x80 | RCODE_SERVFAIL;
     result[6..12].fill(0);
     result
 }
@@ -220,6 +231,47 @@ mod tests {
         assert!(r.is_bootstrap("EXAMPLE.ORG."));
         assert!(!r.is_bootstrap("cdn.example.org"));
         assert!(Resolver::take_from(&mut Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_noncanonical_ipv4_authorities() {
+        for host in [
+            "010.0.0.1",
+            "192.0.002.11",
+            "192.0.2.11.",
+            "192.523",
+            "3221225995",
+            "0xC000020B",
+            "0xC0.0.2.11",
+            "%31%39%32.0.2.11",
+            "192.0.2.256",
+        ] {
+            let raw = format!("https://{host}:8443/dns-query");
+            assert!(resolver(&raw, "127.0.0.1:1080").is_err(), "{host}");
+        }
+        for host in ["192.0.2.11", "DNS10.Example.org", "010.example.org"] {
+            let raw = format!("https://{host}:8443/dns-query");
+            assert!(resolver(&raw, "127.0.0.1:1080").is_ok(), "{host}");
+        }
+    }
+
+    #[test]
+    fn reports_servfail_and_refused_without_changing_the_reply() {
+        let r = resolver("https://example.org/dns-query", "127.0.0.1:1080")
+            .unwrap()
+            .unwrap();
+        let (mut query, _) = crate::dns::build_query("example.org", 1);
+        query[..2].copy_from_slice(&[0xab, 0xcd]);
+        let end = question_end(&query).unwrap();
+        for (rcode, report) in [(0, false), (2, true), (3, false), (5, true)] {
+            let mut expected = failed_reply(&query, end);
+            expected[3] = 0x80 | rcode;
+            let mut wire = expected.clone();
+            wire[..2].fill(0);
+            assert_eq!(r.accept_reply(&query, end, wire), Some(expected));
+            assert_eq!(r.take_failure(), report);
+            assert!(!r.take_failure());
+        }
     }
 
     #[test]
